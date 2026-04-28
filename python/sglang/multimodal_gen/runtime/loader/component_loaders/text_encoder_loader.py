@@ -4,7 +4,7 @@ import os
 import re
 from collections.abc import Generator, Iterable
 from typing import cast
-
+import pinned_allocator
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -290,11 +290,14 @@ class TextEncoderLoader(ComponentLoader):
             model_device = torch.device("cpu")
         else:
             model_device = local_torch_device
-
+        # pinned_allocator.use_pinned(True)
+        # print("pinned_allocator\n")
         with set_default_torch_dtype(PRECISION_TO_TYPE[dtype]):
             with model_device, skip_init_modules():
                 architectures = getattr(model_config, "architectures", [])
+                # pinned_allocator.use_pinned(True)
                 model_cls, _ = ModelRegistry.resolve_model_cls(architectures)
+                # print(f"architectures {architectures}")
                 enable_image_understanding = (
                     True
                     if isinstance(
@@ -374,5 +377,6 @@ class TextEncoderLoader(ComponentLoader):
                     sorted(weights_not_loaded),
                     allowed_missing_patterns,
                 )
+        # pinned_allocator.use_pinned(False)
 
         return model

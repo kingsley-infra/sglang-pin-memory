@@ -404,13 +404,13 @@ def load_model_from_full_model_state_dict(
                 sharded_tensor = torch.empty_like(
                     meta_sharded_param, device=device, dtype=target_dtype
                 )
-                
-                # sharded_tensor = pinned_allocator.pin_empty(
-                #     *meta_sharded_param.shape,
-                #     dtype=target_dtype,
-                #     device=device,
-                #     # memory_format=torch.preserve_format,  # 或具体的 format
-                # )
+                # print("use pinned_allocator for shared_tensor")
+                sharded_tensor = pinned_allocator.pin_empty(
+                    *meta_sharded_param.shape,
+                    dtype=target_dtype,
+                    device=device,
+                    # memory_format=torch.preserve_format,  # 或具体的 format
+                )
 
                 # Preserve requires_grad flag to avoid errors with non-floating dtypes
                 requires_grad = getattr(meta_sharded_param, "requires_grad", False)
