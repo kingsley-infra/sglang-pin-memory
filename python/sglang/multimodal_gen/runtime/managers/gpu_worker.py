@@ -7,7 +7,7 @@ import multiprocessing as mp
 import os
 import time
 from typing import List, Union
-
+import pinned_allocator
 import torch
 from setproctitle import setproctitle
 
