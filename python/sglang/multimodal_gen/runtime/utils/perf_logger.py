@@ -140,6 +140,130 @@ def capture_memory_snapshot() -> MemorySnapshot:
     )
 
 
+# ---------------------------------------------------------------------------
+# Per-stage memory tracing helpers.
+#
+# Prints a compact snapshot at each stage boundary with three views:
+#   - alloc   : torch.cuda.memory_allocated (tensors actively referenced)
+#   - rsrv    : torch.cuda.memory_reserved  (allocator pool, includes cache)
+#   - nvml    : NVML device-wide usage      (same as nvidia-smi, cross-proc)
+# ---------------------------------------------------------------------------
+_NVML_INITIALIZED = False
+_NVML_HANDLE = None
+_NVML_UNAVAILABLE = False
+
+
+def _nvml_handle():
+    """Return a cached NVML device handle for the current device, or None."""
+    global _NVML_INITIALIZED, _NVML_HANDLE, _NVML_UNAVAILABLE
+    if _NVML_UNAVAILABLE:
+        return None
+    if _NVML_HANDLE is not None:
+        return _NVML_HANDLE
+    try:
+        import pynvml
+
+        if not _NVML_INITIALIZED:
+            pynvml.nvmlInit()
+            _NVML_INITIALIZED = True
+        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        _NVML_HANDLE = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
+        return _NVML_HANDLE
+    except Exception as e:  # pragma: no cover — best-effort diagnostic path
+        _NVML_UNAVAILABLE = True
+        print(
+            f"[mem-trace] NVML unavailable ({type(e).__name__}: {e})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
+def _nvml_used_mib():
+    """Return current device-wide used VRAM in MiB, or None on failure."""
+    handle = _nvml_handle()
+    if handle is None:
+        return None
+    try:
+        import pynvml
+
+        return pynvml.nvmlDeviceGetMemoryInfo(handle).used / (1024**2)
+    except Exception:
+        return None
+
+
+def _torch_mem_mib():
+    """Return (allocated, reserved) in MiB from torch's allocator, or (None, None)."""
+    if not torch.cuda.is_available():
+        return None, None
+    return (
+        torch.cuda.memory_allocated() / (1024**2),
+        torch.cuda.memory_reserved() / (1024**2),
+    )
+
+
+def _stage_mem_sample_enter(profiler) -> None:
+    """Sample baseline memory at stage entry and stash on the profiler."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    alloc, rsrv = _torch_mem_mib()
+    nvml = _nvml_used_mib()
+    profiler._mem_alloc_enter = alloc
+    profiler._mem_rsrv_enter = rsrv
+    profiler._mem_nvml_enter = nvml
+    print(
+        f"[mem-trace] {profiler.stage_name:<32} ENTER | "
+        f"alloc={(alloc or 0) / 1024:6.2f} GiB "
+        f"rsrv={(rsrv or 0) / 1024:6.2f} GiB "
+        f"nvml={(nvml or 0) / 1024:6.2f} GiB",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _stage_mem_sample_exit(profiler) -> None:
+    """Print deltas and peaks at stage exit using baselines from entry."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    alloc, rsrv = _torch_mem_mib()
+    nvml = _nvml_used_mib()
+
+    peak_alloc = (
+        torch.cuda.max_memory_allocated() / (1024**2)
+        if torch.cuda.is_available()
+        else None
+    )
+    peak_rsrv = (
+        torch.cuda.max_memory_reserved() / (1024**2)
+        if torch.cuda.is_available()
+        else None
+    )
+
+    base_alloc = getattr(profiler, "_mem_alloc_enter", None) or 0
+    base_rsrv = getattr(profiler, "_mem_rsrv_enter", None) or 0
+    base_nvml = getattr(profiler, "_mem_nvml_enter", None) or 0
+
+    # For NVML we only sampled at entry/exit, so transient peak is a
+    # two-point estimate (may under-report peaks that occur mid-stage).
+    nvml_peak = max(base_nvml, nvml or 0)
+
+    print(
+        f"[mem-trace] {profiler.stage_name:<32} EXIT  | "
+        f"alloc={base_alloc / 1024:5.2f}->{(alloc or 0) / 1024:5.2f} GiB "
+        f"(peak={((peak_alloc or 0)) / 1024:5.2f}, "
+        f"Δ={((alloc or 0) - base_alloc) / 1024:+.2f}) | "
+        f"rsrv={base_rsrv / 1024:5.2f}->{(rsrv or 0) / 1024:5.2f} GiB "
+        f"(peak={((peak_rsrv or 0)) / 1024:5.2f}, "
+        f"Δ={((rsrv or 0) - base_rsrv) / 1024:+.2f}) | "
+        f"nvml={base_nvml / 1024:5.2f}->{(nvml or 0) / 1024:5.2f} GiB "
+        f"(peak>={nvml_peak / 1024:5.2f}, "
+        f"Δ={((nvml or 0) - base_nvml) / 1024:+.2f})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 @dataclasses.dataclass
 class RequestPerfRecord:
     request_id: str
@@ -212,6 +336,13 @@ class StageProfiler:
                 msg += f" ({round(current_platform.get_available_gpu_memory(), 2)} GB left)"
             self.logger.info(msg)
 
+            # [mem-trace] stage entry — record baselines from three viewpoints:
+            #  - torch allocated: tensors actively referenced in this process
+            #  - torch reserved : allocator's memory pool (allocated + cached)
+            #  - nvml used      : device-wide VRAM occupancy (cross-process,
+            #                     same number as nvidia-smi)
+            _stage_mem_sample_enter(self)
+
         if (self.log_timing and self.metrics) or self.log_stage_start_end:
             if (
                 os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
@@ -249,6 +380,9 @@ class StageProfiler:
             self.logger.info(
                 f"[{self.stage_name}] finished in {execution_time_s:.4f} seconds",
             )
+
+            # [mem-trace] stage exit — print per-view deltas and peaks.
+            _stage_mem_sample_exit(self)
 
         if self.log_timing and self.metrics:
             if self._should_record_as_step():

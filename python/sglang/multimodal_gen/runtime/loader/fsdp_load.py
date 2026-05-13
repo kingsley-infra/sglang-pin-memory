@@ -11,6 +11,7 @@ from collections.abc import Callable, Generator
 from itertools import chain
 from typing import Any
 import pinned_allocator
+# import dual_allocator
 import torch
 from torch import nn
 from torch.distributed import DeviceMesh, init_device_mesh
@@ -403,13 +404,6 @@ def load_model_from_full_model_state_dict(
                 assert actual_param is not None
                 sharded_tensor = torch.empty_like(
                     meta_sharded_param, device=device, dtype=target_dtype
-                )
-                # print("use pinned_allocator for shared_tensor")
-                sharded_tensor = pinned_allocator.pin_empty(
-                    *meta_sharded_param.shape,
-                    dtype=target_dtype,
-                    device=device,
-                    # memory_format=torch.preserve_format,  # 或具体的 format
                 )
 
                 # Preserve requires_grad flag to avoid errors with non-floating dtypes
